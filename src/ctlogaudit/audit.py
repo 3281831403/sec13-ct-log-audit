@@ -17,7 +17,7 @@ STRICT_MIN_TREE = 4
 
 
 def _text(value, limit, low=1):
-    if not isinstance(value, str) or not value.isascii():
+    if not isinstance(value, str) or not value.isascii() or not value.isprintable():
         raise ValueError(ERROR)
     if not low <= len(value) <= limit:
         raise ValueError(ERROR)
@@ -47,10 +47,27 @@ def _node(left, right):
 def _root(leaves):
     if len(leaves) == 1:
         return leaves[0]
-    split = 1
-    while split * 2 < len(leaves):
-        split *= 2
-    return _node(_root(leaves[:split]), _root(leaves[split:]))
+    # Iterative Merkle fold: slot k holds the pending left subtree of 2**k
+    # leaves. A carry pairs the new right subtree against the pending left,
+    # matching binary-split recursion exactly, with bounded stack depth so
+    # trees up to MAX_SIZE leaves never hit the recursion limit.
+    stack = []
+    for leaf in leaves:
+        digest = leaf
+        level = 0
+        while level < len(stack) and stack[level] is not None:
+            digest = _node(stack[level], digest)
+            stack[level] = None
+            level += 1
+        if level == len(stack):
+            stack.append(digest)
+        else:
+            stack[level] = digest
+    merged = None
+    for digest in stack:
+        if digest is not None:
+            merged = digest if merged is None else _node(digest, merged)
+    return merged
 
 
 def profile(policy=DEFAULT_POLICY):
@@ -74,7 +91,7 @@ def parse_sth(document):
     if set(document) != {"log_id", "tree_size", "root_hash", "timestamp", "signature"}:
         raise ValueError(ERROR)
     log_id = _text(document["log_id"], MAX_LOG)
-    tree_size = _count(document["tree_size"], 0, MAX_SIZE)
+    tree_size = _count(document["tree_size"], 1, MAX_SIZE)
     root_hash = _hex(document["root_hash"], 64)
     timestamp = _count(document["timestamp"], 0, 10**10)
     signature = _hex(document["signature"], 64)
@@ -101,17 +118,21 @@ def verify_sth(state, log_keys):
         raise ValueError(ERROR)
     if state["log_id"] not in log_keys:
         raise ValueError(ERROR)
+    registered_key = log_keys[state["log_id"]]
+    if not isinstance(registered_key, str) or not registered_key.isascii():
+        raise ValueError(ERROR)
     material = "|".join(
         (
             "sth",
             state["log_id"],
             str(state["tree_size"]),
+            state["root_hash"],
             str(state["timestamp"]),
-            log_keys[state["log_id"]],
+            registered_key,
         )
     )
     expected = hashlib.sha256(material.encode("ascii")).hexdigest()
-    if state["signature"].lower() != expected.lower():
+    if state["signature"] != expected:
         raise ValueError(ERROR)
     out = dict(state)
     out["state"] = "signature"
@@ -128,13 +149,19 @@ def accept_entry(state, entry):
         raise ValueError(ERROR)
     index = _count(entry["index"], 0, MAX_SIZE)
     timestamp = _count(entry["timestamp"], 0, 10**10)
-    leaf_hash = _hex(entry["leaf_hash"].lower(), 64)
+    leaf_hash = _hex(entry["leaf_hash"], 64)
+    if index != len(state["leaves"]):
+        raise ValueError(ERROR)
+    if timestamp > state["timestamp"]:
+        raise ValueError(ERROR)
     if state["leaves"]:
-        last = state["leaves"][-1]["timestamp"]
+        floor = state["leaves"][-1]["timestamp"]
     elif state["previous"]:
-        last = state["previous"]["timestamp"]
+        floor = state["previous"]["timestamp"]
     else:
-        last = 0
+        floor = 0
+    if timestamp < floor:
+        raise ValueError(ERROR)
     out = dict(state)
     out["state"] = "entries"
     out["stage"] = "entries"
@@ -173,6 +200,8 @@ def check_consistency(state, previous):
         raise ValueError(ERROR)
     size = _count(previous["tree_size"], 0, MAX_SIZE)
     timestamp = _count(previous["timestamp"], 0, 10**10)
+    if size > state["tree_size"]:
+        raise ValueError(ERROR)
     if timestamp > state["timestamp"]:
         raise ValueError(ERROR)
     if size == 0:
@@ -181,6 +210,9 @@ def check_consistency(state, previous):
         root_hash = ""
     else:
         root_hash = _hex(previous["root_hash"], 64)
+        prefix_root = _root([item["leaf_hash"] for item in state["leaves"][:size]])
+        if prefix_root != root_hash:
+            raise ValueError(ERROR)
     out = dict(state)
     out["state"] = "consistent"
     out["stage"] = "consistency"
@@ -201,7 +233,7 @@ def judge_policy(state, policy=DEFAULT_POLICY, now=0):
     if policy == "strict":
         if state["tree_size"] < STRICT_MIN_TREE:
             raise ValueError(ERROR)
-        if now - state["timestamp"] >= MMD:
+        if now - state["timestamp"] > MMD:
             raise ValueError(ERROR)
     out = dict(state)
     out["state"] = "judged"
@@ -238,8 +270,17 @@ def run_audit(sth_document, entries, log_keys, policy=DEFAULT_POLICY, now=0, pre
         state = verify_sth(state, log_keys)
     except ValueError:
         return _reject("signature", "signature_bad")
-    if not isinstance(entries, list) or len(entries) > MAX_ENTRIES:
-        raise ValueError(ERROR)
+    if previous is None:
+        previous = {"tree_size": 0, "root_hash": "", "timestamp": 0}
+    if isinstance(previous, dict):
+        state = dict(state)
+        state["previous"] = {
+            "tree_size": previous.get("tree_size", 0),
+            "root_hash": previous.get("root_hash", ""),
+            "timestamp": previous.get("timestamp", 0),
+        }
+    if not isinstance(entries, list):
+        return _reject("entries", "entry_rejected")
     for entry in entries:
         try:
             state = accept_entry(state, entry)
@@ -249,8 +290,6 @@ def run_audit(sth_document, entries, log_keys, policy=DEFAULT_POLICY, now=0, pre
         state = check_entries(state)
     except ValueError:
         return _reject("entries", "root_mismatch")
-    if previous is None:
-        previous = {"tree_size": 0, "root_hash": "", "timestamp": 0}
     try:
         state = check_consistency(state, previous)
     except ValueError:
